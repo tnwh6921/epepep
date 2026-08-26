@@ -3,8 +3,12 @@
 
 const audioContext = new (window.AudioContext || window.webkitAudioContext)();
 const audioBufferCache = {};
+const slicedAudioUrlCache = new Map();
 
 export async function getSlicedAudioBlobUrl(url, startTime, endTime) {
+    const cacheKey = `${url}|${Number(startTime).toFixed(3)}|${Number(endTime).toFixed(3)}`;
+    if (slicedAudioUrlCache.has(cacheKey)) return slicedAudioUrlCache.get(cacheKey);
+
     if (!audioBufferCache[url]) {
         const response = await fetch(url);
         const arrayBuffer = await response.arrayBuffer();
@@ -26,7 +30,9 @@ export async function getSlicedAudioBlobUrl(url, startTime, endTime) {
         }
     }
     
-    return audioBufferToWavURL(newBuffer);
+    const blobUrl = audioBufferToWavURL(newBuffer);
+    slicedAudioUrlCache.set(cacheKey, blobUrl);
+    return blobUrl;
 }
 
 function audioBufferToWavURL(buffer) {

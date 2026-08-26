@@ -64,15 +64,25 @@ def get_tone_combo(jyutping):
     return "+".join(tones)
 
 def get_textgrid(unit):
-    tg_path = f'asset/unit{unit}/Unit{unit}.textgrid'
+    tg_candidates = [
+        f'asset/unit{unit}/Unit{unit}.textgrid',
+        f'asset/unit{unit}/Unit{unit}.TextGrid',
+        f'asset/unit{unit}/Unit{unit}'
+    ]
     times = {}
-    if os.path.exists(tg_path):
+    tg_path = next((path for path in tg_candidates if os.path.exists(path)), None)
+    if tg_path:
         with open(tg_path, 'r', encoding='utf-16') as f:
             content = f.read()
-        for m in re.finditer(r'xmin\s*=\s*([\d\.]+)\s*xmax\s*=\s*([\d\.]+)\s*text\s*=\s*"([^"]+)"', content):
+        number = r'-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?'
+        interval_pattern = rf'xmin\s*=\s*({number})\s*xmax\s*=\s*({number})\s*text\s*=\s*"([^"]+)"'
+        for m in re.finditer(interval_pattern, content):
             text = m.group(3).strip()
             if text and text not in times:
-                times[text] = {"startTime": float(m.group(1)), "endTime": float(m.group(2))}
+                times[text] = {
+                    "startTime": max(0.0, float(m.group(1))),
+                    "endTime": float(m.group(2))
+                }
     return times
 
 lessons = []
@@ -107,6 +117,24 @@ for _, row in struct2_df.iterrows():
         current_lesson['title'] = data
     elif module_type == 'LearningObjectives':
         current_lesson['description'] = data
+    elif module_type == 'Revision':
+        current_lesson['modules'].append({
+            "type": "Revision",
+            "title": module_c or "溫習",
+            "data": data
+        })
+    elif module_type == 'RevAudio':
+        items = []
+        for char in data:
+            if char.strip():
+                items.append(make_audio_item(unit, char, tg))
+        current_lesson['modules'].append({
+            "type": "AudioPractice",
+            "subType": "Content_Mono",
+            "title": "",
+            "items": items,
+            "sectionRole": "revision-audio"
+        })
     elif module_type == 'Content':
         current_lesson['modules'].append({
             "type": "Content",
@@ -200,7 +228,7 @@ for _, row in struct2_df.iterrows():
         })
     elif module_type == 'Colour_puzzle':
         chars = list(data)
-        distinct_chars = set(chars)
+        distinct_chars = dict.fromkeys(chars)
         distinct_items = []
         for char in distinct_chars:
             if char.strip():

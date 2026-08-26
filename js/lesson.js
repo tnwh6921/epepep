@@ -1,9 +1,9 @@
 // Lesson Page Controller
 // Handles loading and displaying lesson content dynamically based on modules
 
-import { loadLessonsData } from './data-loader.js';
+import { loadLessonsData } from './data-loader.js?v=20260827f';
 import { createQuiz } from './quiz.js';
-import { renderColourColour, renderColourPuzzle, renderColourMC } from './colour-game.js';
+import { renderColourColour, renderColourPuzzle, renderColourMC } from './colour-game.js?v=20260827h';
 import { AudioPlayer } from './audio.js';
 import {
     getOfflineMessage,
@@ -22,6 +22,7 @@ let experimentState = {
     training: false,
     mode: 'full-viz',
     hideQuizzesAndGames: false,
+    showExercises: true,
     fullAccess: false,
     fullAccessToken: ''
 };
@@ -50,7 +51,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         experimentState = {
             training: access.training,
             mode: access.mode,
-            hideQuizzesAndGames: access.fullAccess ? false : shouldHideQuizzesAndGames(experimentConfig),
+            hideQuizzesAndGames: urlParams.get('exercises') === 'off' ||
+                (access.fullAccess ? false : shouldHideQuizzesAndGames(experimentConfig)),
+            showExercises: urlParams.get('exercises') !== 'off',
             fullAccess: access.fullAccess === true,
             fullAccessToken: access.token || ''
         };
@@ -103,26 +106,36 @@ function renderLesson() {
     container.innerHTML = '';
     
     if (currentLesson.description) {
-        const descDiv = document.createElement('div');
-        descDiv.className = 'intro mb-3';
-        descDiv.innerHTML = `<p style="font-weight:bold; color:var(--text-secondary);">${currentLesson.description}</p>`;
+        const descDiv = document.createElement('section');
+        descDiv.className = 'lesson-objectives';
+        descDiv.innerHTML = `
+            <h1 class="learning-objectives-title">學習目標</h1>
+            <p>${currentLesson.description}</p>
+        `;
         container.appendChild(descDiv);
     }
     
     if (currentLesson.modules) {
         let currentColourSection = null;
+        let currentRevisionSection = null;
 
         currentLesson.modules.forEach((module, idx) => {
             if (shouldSkipModule(module)) {
                 currentColourSection = null;
+                currentRevisionSection = null;
                 return;
             }
 
             const isColourModule = ['Colour_colour', 'Colour_puzzle', 'Colour_MC'].includes(module.type);
+            const belongsToRevision = module.sectionRole === 'revision-audio' && currentRevisionSection;
             
             let section;
             
-            if (isColourModule) {
+            if (belongsToRevision) {
+                currentColourSection = null;
+                section = currentRevisionSection;
+            } else if (isColourModule) {
+                currentRevisionSection = null;
                 if (!currentColourSection) {
                     currentColourSection = document.createElement('section');
                     currentColourSection.className = 'section content-box mb-3 fade-in';
@@ -136,8 +149,10 @@ function renderLesson() {
                 section = currentColourSection;
             } else {
                 currentColourSection = null;
+                currentRevisionSection = null;
                 section = document.createElement('section');
-                section.className = 'section content-box mb-3 fade-in';
+                section.className = 'section content-box fade-in';
+                if (module.sectionRole) section.classList.add(module.sectionRole);
                 
                 if (module.title) {
                     const h2 = document.createElement('h2');
@@ -150,6 +165,11 @@ function renderLesson() {
             switch(module.type) {
                 case 'Content':
                     section.innerHTML += `<p>${module.data.replace(/\n/g, '<br>')}</p>`;
+                    break;
+                case 'Revision':
+                    section.classList.add('revision-section');
+                    section.innerHTML += `<p>${module.data.replace(/\n/g, '<br>')}</p>`;
+                    currentRevisionSection = section;
                     break;
                 case 'AudioPractice':
                     section.appendChild(renderAudioPractice(module, idx));      
@@ -182,7 +202,7 @@ function renderLesson() {
     updateNavigationButtons();
     translateDOM(document.body);
 
-    // Initialize standard wavesurfers globally for rendered elements
+    // Observe pitch panels; only cards near the viewport are rendered.
     if (experimentState.mode !== 'no-viz') {
         setTimeout(() => audioPlayer.initializeWavesurfers(), 200);
     }
@@ -206,8 +226,7 @@ function renderAudioPractice(module, moduleIdx) {
         module.groups.forEach((group, groupIdx) => {
             const groupTitle = document.createElement('h3');
             groupTitle.textContent = group.title;
-            groupTitle.style.marginTop = '2rem';
-            groupTitle.style.marginBottom = '1rem';
+            groupTitle.className = 'tone-group-title';
             container.appendChild(groupTitle);
             
             const grid = document.createElement('div');
@@ -243,64 +262,63 @@ function renderAudioPractice(module, moduleIdx) {
 }
 
 function buildAudioPracticeItemHTML(item, audioId, module, isCompact = false, useVisualization = true) {
-    const headingSize = isCompact ? '1.5rem' : '2rem';
-    const waveHeight = isCompact ? '120px' : '180px';
-    const btnLabelPlay = '🎧';
-    const btnLabelRec = isCompact ? '🎤' : '🎤 對比錄音';
-    const btnStyle = isCompact ? 'padding: 0.4rem; justify-content: center;' : '';
-    const ctrlStyle = isCompact ? 'display:flex; flex-direction:row; gap:0.5rem; justify-content:center;' : '';
+    const btnLabelRec = '&#9679;';
     const voice = normalizeVoice(item.voice);
     const voiceLabel = voice === 'male' ? '男聲' : voice === 'female' ? '女聲' : '';
     const voiceBadge = voiceLabel ? `<span class="voice-badge voice-${voice}">${voiceLabel}</span>` : '';
     const jyutping = item.jyutping || '';
+    const formattedJyutping = formatJyutping(jyutping);
     const sampleDisplay = useVisualization
         ? `
-        <div>
-            <div style="font-size:0.75rem; color:var(--text-secondary); margin-top: 0.5rem;">示範音調：</div>
-            <div class="waveform" id="waveform-${audioId}" data-src="${item.audioFile}" data-start="${item.startTime !== undefined ? item.startTime : ''}" data-end="${item.endTime !== undefined ? item.endTime : ''}" data-voice="${voice}" data-jyutping="${jyutping}" style="height: ${waveHeight}; background: #eee; border-radius: 8px; border: 2px solid var(--primary-color);"></div>
-        </div>
+        <div class="waveform" id="waveform-${audioId}" data-src="${item.audioFile}" data-start="${item.startTime !== undefined ? item.startTime : ''}" data-end="${item.endTime !== undefined ? item.endTime : ''}" data-voice="${voice}" data-jyutping="${jyutping}" role="img" aria-label="${item.character} 音高曲線"></div>
         `
         : `
         <div class="audio-only-sample">
-            <span>示範錄音</span>
+            <span>錄音示例</span>
         </div>
         `;
     const recordingDisplay = module.subType !== 'Content_Mono'
         ? (useVisualization
             ? `
-        <div class="mt-1 hidden" id="spectrogram-container-${audioId}">
-             <div style="font-size:0.75rem; color:var(--text-secondary);">你的音調：</div>
-             <div class="spectrogram" id="spectrogram-${audioId}" style="height: ${waveHeight}; background: #eee; border-radius: 8px; border: 2px solid #FFA500;"></div>
-        </div>
+        <div class="recording-attempts hidden" id="recording-attempts-${audioId}"></div>
         `
             : `
-        <div class="mt-1 hidden audio-only-recording" id="recording-playback-container-${audioId}"></div>
+        <div class="hidden recording-attempts audio-only-recording" id="recording-playback-container-${audioId}"></div>
         `)
         : '';
 
     return `
         <div class="audio-header">
-            <h4 style="font-size: ${headingSize}; margin: 0;">${item.character}</h4>
-            <div class="audio-meta-row">
-                <div class="audio-romanization" style="${isCompact ? 'font-size:0.9rem;' : ''}">${item.jyutping}</div>
-                ${voiceBadge}
+            <div class="audio-heading">
+                <h4>${item.character}</h4>
+                <div class="audio-meta-row">
+                    <div class="audio-romanization">${formattedJyutping}</div>
+                    ${voiceBadge}
+                </div>
             </div>
         </div>
-        ${sampleDisplay}
-        ${recordingDisplay}
-        
-        <div class="audio-controls" style="${ctrlStyle}">
-            <button class="btn-icon secondary" style="${isCompact ? 'flex:1; ' + btnStyle : ''}" onclick="window.playAudio('${audioId}', '${item.audioFile}', ${item.startTime !== undefined ? item.startTime : 'null'}, ${item.endTime !== undefined ? item.endTime : 'null'})">
-                ${btnLabelPlay}
-            </button>
-            ${module.subType !== 'Content_Mono' ? `
-            <button class="btn-icon" style="${isCompact ? 'flex:1; ' + btnStyle : ''}" data-record-button="${audioId}" data-default-label="${btnLabelRec}" onclick="window.recordAudio('${audioId}')">
-                ${btnLabelRec}
-            </button>
-            ` : ''}
+        <div class="audio-visuals" id="audio-visuals-${audioId}">
+            <div class="audio-sample-panel">
+                <div class="audio-panel-toolbar">
+                    <button type="button" class="btn-icon audio-action-button audio-play-button voice-play-button voice-${voice}" title="播放示範" aria-label="播放示範" onclick="window.playAudio('${audioId}', '${item.audioFile}', ${item.startTime !== undefined ? item.startTime : 'null'}, ${item.endTime !== undefined ? item.endTime : 'null'})">
+                        &#9654;
+                    </button>
+                    ${module.subType !== 'Content_Mono' ? `
+                    <button type="button" class="btn-icon audio-action-button audio-record-button" title="錄音" aria-label="錄音" data-record-button="${audioId}" data-default-label="${btnLabelRec}" onclick="window.recordAudio('${audioId}')">
+                        ${btnLabelRec}
+                    </button>
+                    ` : ''}
+                </div>
+                ${sampleDisplay}
+            </div>
+            ${recordingDisplay}
         </div>
-        <div id="recording-status-${audioId}" class="hidden" style="margin-top: 0.5rem; font-size: 0.8rem;"></div>
+        <div id="recording-status-${audioId}" class="recording-status hidden"></div>
     `;
+}
+
+function formatJyutping(jyutping) {
+    return String(jyutping).replace(/([1-6])(?=\s|$)/g, '<strong class="jyutping-tone">$1</strong>');
 }
 
 function normalizeVoice(voice) {
@@ -353,6 +371,12 @@ function setupNavigation() {
 function buildLessonHref(lessonNumber) {
     if (lessonNumber === 'index') {
         const params = new URLSearchParams();
+        if (experimentState.mode === 'no-viz') {
+            params.set('mode', 'no-viz');
+        }
+        if (!experimentState.showExercises) {
+            params.set('exercises', 'off');
+        }
         if (experimentState.fullAccessToken) {
             params.set('fullAccess', experimentState.fullAccessToken);
         }
@@ -363,6 +387,10 @@ function buildLessonHref(lessonNumber) {
 
     if (experimentState.mode !== 'full-viz') {
         params.set('mode', experimentState.mode);
+    }
+
+    if (!experimentState.showExercises) {
+        params.set('exercises', 'off');
     }
 
     if (experimentState.fullAccessToken) {

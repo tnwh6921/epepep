@@ -1,7 +1,7 @@
 // Main Application Entry Point
 // Loads lesson cards on the home page
 
-import { loadLessonsData } from './data-loader.js';
+import { loadLessonsData } from './data-loader.js?v=20260827f';
 import {
     getOfflineMessage,
     isHomepageVisible,
@@ -13,14 +13,22 @@ import {
 import { initLanguageToggle } from './translator.js';
 import { translateDOM } from './dom-translator.js';
 
+const HOME_PREFERENCES_KEY = 'toneduck-course-preferences';
+
 // Initialize the application
 document.addEventListener('DOMContentLoaded', async () => {
     let fullAccessToken = '';
+    let fullAccessMode = 'full-viz';
+    const preferences = loadHomePreferences(new URLSearchParams(window.location.search));
+    initializeHomeControls(preferences, () => {
+        updateLessonCardLinks({ fullAccessToken, fullAccessMode, preferences });
+    });
 
     try {
         const experimentConfig = await loadExperimentConfig();
         const fullAccess = await resolveFullAccess(experimentConfig, new URLSearchParams(window.location.search));
         fullAccessToken = fullAccess.ok ? fullAccess.token : '';
+        fullAccessMode = fullAccess.ok ? fullAccess.mode : 'full-viz';
 
         if (!fullAccess.ok && (!isSiteActive(experimentConfig) || !isHomepageVisible(experimentConfig))) {
             renderExperimentNotice(getOfflineMessage(experimentConfig));
@@ -34,7 +42,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         return;
     }
 
-    await loadLessonCards({ fullAccessToken });
+    await loadLessonCards({ fullAccessToken, fullAccessMode, preferences });
     
     initLanguageToggle();
     translateDOM(document.body);
@@ -76,11 +84,16 @@ function createLessonCard(lesson, lessonNumber, options = {}) {
     const card = document.createElement('a');
     card.href = buildLessonHref(lessonNumber, options);
     card.className = 'lesson-card fade-in';
+    card.dataset.lessonNumber = String(lessonNumber);
     
     card.innerHTML = `
-        <span class="lesson-number">單元 ${lessonNumber}</span>
-        <h3>${lesson.title}</h3>
-        <p>${lesson.description}</p>
+        <span class="lesson-number">${String(lessonNumber).padStart(2, '0')}</span>
+        <span class="lesson-card-content">
+            <span class="lesson-card-label">單元 ${lessonNumber}</span>
+            <h3>${lesson.title}</h3>
+            <p>${lesson.description}</p>
+        </span>
+        <span class="lesson-card-arrow" aria-hidden="true">→</span>
     `;
     
     return card;
@@ -89,11 +102,66 @@ function createLessonCard(lesson, lessonNumber, options = {}) {
 function buildLessonHref(lessonNumber, options = {}) {
     const params = new URLSearchParams({ lesson: String(lessonNumber) });
 
+    const visualizationEnabled = options.preferences?.visualization !== false;
+    const exercisesEnabled = options.preferences?.exercises !== false;
+
+    if (!visualizationEnabled || options.fullAccessMode === 'no-viz') {
+        params.set('mode', 'no-viz');
+    }
+
+    if (!exercisesEnabled) {
+        params.set('exercises', 'off');
+    }
+
     if (options.fullAccessToken) {
         params.set('fullAccess', options.fullAccessToken);
     }
 
     return `lesson.html?${params.toString()}`;
+}
+
+function loadHomePreferences(urlParams) {
+    try {
+        const stored = JSON.parse(localStorage.getItem(HOME_PREFERENCES_KEY) || '{}');
+        return {
+            visualization: urlParams.get('mode') === 'no-viz' ? false : stored.visualization !== false,
+            exercises: urlParams.get('exercises') === 'off' ? false : stored.exercises !== false
+        };
+    } catch {
+        return { visualization: true, exercises: true };
+    }
+}
+
+function initializeHomeControls(preferences, onChange) {
+    const visualizationToggle = document.getElementById('visualizationToggle');
+    const exercisesToggle = document.getElementById('exercisesToggle');
+    const loginButton = document.getElementById('loginButton');
+
+    if (visualizationToggle) visualizationToggle.checked = preferences.visualization;
+    if (exercisesToggle) exercisesToggle.checked = preferences.exercises;
+
+    const save = () => {
+        preferences.visualization = visualizationToggle ? visualizationToggle.checked : true;
+        preferences.exercises = exercisesToggle ? exercisesToggle.checked : true;
+        try {
+            localStorage.setItem(HOME_PREFERENCES_KEY, JSON.stringify(preferences));
+        } catch {
+            // The URL still carries the selected options when storage is unavailable.
+        }
+        onChange();
+    };
+
+    visualizationToggle?.addEventListener('change', save);
+    exercisesToggle?.addEventListener('change', save);
+    loginButton?.addEventListener('click', () => {
+        alert('登入功能即將開放');
+    });
+}
+
+function updateLessonCardLinks(options) {
+    document.querySelectorAll('.lesson-card[data-lesson-number]').forEach(card => {
+        card.href = buildLessonHref(Number(card.dataset.lessonNumber), options);
+    });
 }
 
 // Export for testing

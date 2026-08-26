@@ -31,23 +31,22 @@ class Quiz {
             // Add spectrogram container for options (Req 6)
             const specWrapper = document.createElement('div');
             specWrapper.id = `quiz-${this.id}-spec-${index}`;
-            specWrapper.style.width = '100%';
-            specWrapper.style.marginBottom = '10px';
             specWrapper.className = 'hidden';
             
-            // Store HTML to be injected later so Wavesurfer gets correct width when visible
+            // Inject after answering so hidden quiz options do no pitch work.
             specWrapper.dataset.html = `
-                <div style="font-size:0.7rem; color:var(--text-secondary); text-align:left;">圖譜及音高：</div>
-                <div class="waveform" id="waveform-q${this.id}-o${index}" data-src="${option.audioFile}" data-start="${option.startTime !== undefined ? option.startTime : ''}" data-end="${option.endTime !== undefined ? option.endTime : ''}" data-voice="${voice}" data-jyutping="${option.jyutping || ''}" style="height: 60px; background: #eee; border-radius: 8px; border: 2px solid var(--primary-color);"></div>
+                <div class="waveform compact-waveform" id="waveform-q${this.id}-o${index}" data-src="${option.audioFile}" data-start="${option.startTime !== undefined ? option.startTime : ''}" data-end="${option.endTime !== undefined ? option.endTime : ''}" data-voice="${voice}" data-jyutping="${option.jyutping || ''}"></div>
             `;
             
             const audioBtn = document.createElement('button');
-            audioBtn.className = 'btn-icon secondary quiz-audio-btn';
+            audioBtn.className = `btn-icon audio-action-button quiz-audio-btn voice-play-button voice-${voice}`;
+            audioBtn.title = '播放示範';
+            audioBtn.setAttribute('aria-label', '播放示範');
             audioBtn.onclick = (e) => {
                 e.stopPropagation();
                 window.playAudio(`q${this.id}-o${index}`, option.audioFile, option.startTime, option.endTime);
             };
-            audioBtn.innerHTML = `🎧`;
+            audioBtn.innerHTML = `&#9654;`;
             
             const selectBtn = document.createElement('button');
             selectBtn.className = 'btn-icon quiz-choice-btn';
@@ -61,9 +60,13 @@ class Quiz {
             resultJyutping.style.color = 'var(--text-secondary)';
             resultJyutping.textContent = option.jyutping;
             
-            optWrapper.appendChild(selectBtn);
+            const optionRow = document.createElement('div');
+            optionRow.className = 'quiz-option-row';
+            optionRow.appendChild(selectBtn);
+            optionRow.appendChild(audioBtn);
+
+            optWrapper.appendChild(optionRow);
             optWrapper.appendChild(specWrapper);
-            optWrapper.appendChild(audioBtn);
             optWrapper.appendChild(resultJyutping);
             
             optionsContainer.appendChild(optWrapper);

@@ -1,33 +1,43 @@
 // Audio Player and Recorder Module
-// Handles audio playback, recording, and visualization (Waveform/Pitch curve)
+// Handles audio playback, recording, and lightweight pitch visualization.
 
 import { computePitchCurve, drawPitchCurve } from './pitch.js';
 import { getSlicedAudioBlobUrl } from './audio-slicer.js';
 
-const PITCH_AXIS_LABELS = [400, 350, 300, 250, 200, 150, 100, 70, 50, 40, 0];
-let waveSurferModule = null;
-
-async function loadWaveSurfer() {
-    if (!waveSurferModule) {
-        waveSurferModule = await import('https://unpkg.com/wavesurfer.js@7/dist/wavesurfer.esm.js');
-    }
-
-    return waveSurferModule.default;
-}
+const PITCH_AXIS_LABELS = [400, 300, 200, 100, 40];
+const POINTS_PER_SYLLABLE = 20;
+const MAX_CONCURRENT_PITCH_JOBS = 2;
 
 function createPitchAxis() {
     const yAxis = document.createElement('div');
-    yAxis.style.display = 'flex';
-    yAxis.style.flexDirection = 'column';
-    yAxis.style.justifyContent = 'space-between';
-    yAxis.style.fontSize = '8px';
-    yAxis.style.padding = '2px 4px';
-    yAxis.style.color = '#555';
-    yAxis.style.backgroundColor = 'rgba(255,255,255,0.7)';
-    yAxis.style.borderRight = '1px solid #ccc';
-    yAxis.style.zIndex = '15';
+    yAxis.className = 'pitch-axis';
     yAxis.innerHTML = PITCH_AXIS_LABELS.map(freq => `<span>${freq}Hz</span>`).join('');
     return yAxis;
+}
+
+function createPitchCanvas(container) {
+    container.classList.add('pitch-panel');
+    container.appendChild(createPitchAxis());
+
+    const chart = document.createElement('div');
+    chart.className = 'pitch-chart';
+    container.appendChild(chart);
+
+    const canvas = document.createElement('canvas');
+    canvas.setAttribute('aria-hidden', 'true');
+    chart.appendChild(canvas);
+    return { canvas, chart };
+}
+
+function getDisplayPointBudget(jyutping) {
+    const syllables = String(jyutping || '').trim().split(/\s+/).filter(Boolean).length;
+    return Math.max(POINTS_PER_SYLLABLE, syllables * POINTS_PER_SYLLABLE);
+}
+
+function getTrackDuration(pitches) {
+    if (Number.isFinite(pitches.durationSeconds)) return pitches.durationSeconds;
+    const lastPoint = pitches[pitches.length - 1];
+    return lastPoint ? lastPoint.time + 0.06 : 1;
 }
 
 export class AudioPlayer {
@@ -38,149 +48,116 @@ export class AudioPlayer {
         this.currentRecordingId = null;
         this.visualizationEnabled = options.visualizationEnabled !== false;
         
-        // Cache object to store wavesurfer instances
-        this.wavesurfers = {};
-        this.recordWavesurfers = {};
-        
-        // Custom simple audio player fallback if Wavesurfer not used for quiz
         this.simpleAudios = {};
+        this.waveformObserver = null;
+        this.pitchQueue = [];
+        this.activePitchJobs = 0;
     }
 
     setVisualizationEnabled(isEnabled) {
         this.visualizationEnabled = isEnabled === true;
     }
     
-    // Initialize wavesurfers for original samples
+    // Kept under the old public name because lesson and quiz modules call it.
+    // Off-screen words create no canvas and run no F0 analysis.
     initializeWavesurfers() {
         if (!this.visualizationEnabled) return;
 
-        const greyMap = [];
-        for (let i = 0; i < 256; i++) {
-            const v = (255 - i) / 255;
-            greyMap.push([v, v, v, 1]);
+        if (!this.waveformObserver && 'IntersectionObserver' in window) {
+            this.waveformObserver = new IntersectionObserver((entries) => {
+                entries.forEach((entry) => {
+                    if (!entry.isIntersecting) return;
+                    this.waveformObserver.unobserve(entry.target);
+                    this.queuePitchPanel(entry.target);
+                });
+            }, { rootMargin: '240px 0px', threshold: 0.01 });
         }
 
-        const waveforms = document.querySelectorAll('.waveform');
-        waveforms.forEach(async el => {
-            const id = el.id.replace('waveform-', '');
-            const src = el.getAttribute('data-src');
-            const startStr = el.getAttribute('data-start');
-            const endStr = el.getAttribute('data-end');
-            const voice = el.getAttribute('data-voice') || 'neutral';
-            
-            if (src && !this.wavesurfers[id]) {
-                this.wavesurfers[id] = 'loading'; // prevent double init
-                
-                let finalUrl = src;
-                if (startStr && endStr && startStr !== 'null' && endStr !== 'null' && startStr !== '' && endStr !== '') {
-                    try {
-                        finalUrl = await getSlicedAudioBlobUrl(src, parseFloat(startStr), parseFloat(endStr));
-                    } catch (err) {
-                        console.error('Slicing failed:', err);
-                    }
-                }
-
-                // Ensure container structure is right for overlaying pitch and axis
-                el.style.position = 'relative';
-                el.style.display = 'flex';
-                
-                el.appendChild(createPitchAxis());
-                
-                const wavesurferContainer = document.createElement('div');
-                wavesurferContainer.style.flex = '1';
-                wavesurferContainer.style.position = 'relative';
-                wavesurferContainer.style.overflow = 'hidden';
-                el.appendChild(wavesurferContainer);
-                
-                const canvas = document.createElement('canvas');
-                canvas.style.position = 'absolute';
-                canvas.style.top = '0';
-                canvas.style.left = '0';
-                canvas.style.width = '100%';
-                canvas.style.height = '100%';
-                canvas.style.pointerEvents = 'none'; // let clicks pass through to wavesurfer
-                canvas.style.zIndex = '10'; // ensure above graph
-                wavesurferContainer.appendChild(canvas);
-                
-                let WaveSurfer;
-                try {
-                    WaveSurfer = await loadWaveSurfer();
-                } catch (error) {
-                    console.error('Could not load visualization library:', error);
-                    wavesurferContainer.innerHTML = `<div style="text-align:center; padding-top:15px; color:var(--text-secondary);">圖像載入失敗</div>`;
-                    return;
-                }
-
-                const ws = WaveSurfer.create({
-                    container: wavesurferContainer,
-                    waveColor: 'transparent',
-                    progressColor: 'rgba(0, 0, 0, 0.1)',
-                    cursorColor: '#333',
-                    // Optional: remove height explicitly so it fills the parent completely
-                    // height: 60,
-                });
-                
-                ws.on('ready', async () => {
-                    const duration = ws.getDuration();
-                    const rect = wavesurferContainer.getBoundingClientRect();
-                    canvas.width = rect.width;
-                    canvas.height = rect.height;
-                    
-                    try {
-                        const pitches = await computePitchCurve(finalUrl);
-                        canvas.style.pointerEvents = 'auto'; // allow hover
-                        drawPitchCurve(canvas, pitches, duration, voice);
-                    } catch (e) {
-                        console.error('Error drawing pitch curve:', e);
-                    }
-                });
-
-                ws.on('error', (err) => {
-                    console.log('Wavesurfer failed to load file:', finalUrl, err);
-                });
-
-                ws.load(finalUrl).catch(e => {
-                    console.warn("Could not load audio file: " + finalUrl, e);
-                    wavesurferContainer.innerHTML = `<div style="text-align:center; padding-top:15px; color:var(--text-secondary);">錄音未找到</div>`;
-                });
-                this.wavesurfers[id] = ws;
+        document.querySelectorAll('.waveform').forEach((el) => {
+            if (el.dataset.pitchState) return;
+            el.dataset.pitchState = 'observed';
+            if (this.waveformObserver) {
+                this.waveformObserver.observe(el);
+            } else {
+                this.queuePitchPanel(el);
             }
         });
     }
 
-    // Play standard audio (with wavesurfer if available, otherwise native)
+    queuePitchPanel(el) {
+        if (el.dataset.pitchState === 'queued' || el.dataset.pitchState === 'ready') return;
+        el.dataset.pitchState = 'queued';
+        this.pitchQueue.push(el);
+        this.runPitchQueue();
+    }
+
+    runPitchQueue() {
+        while (this.activePitchJobs < MAX_CONCURRENT_PITCH_JOBS && this.pitchQueue.length > 0) {
+            const el = this.pitchQueue.shift();
+            this.activePitchJobs++;
+            this.initializePitchPanel(el).finally(() => {
+                this.activePitchJobs--;
+                this.runPitchQueue();
+            });
+        }
+    }
+
+    async initializePitchPanel(el) {
+        const src = el.dataset.src;
+        if (!src) return;
+
+        const start = Number.parseFloat(el.dataset.start);
+        const end = Number.parseFloat(el.dataset.end);
+        const voice = el.dataset.voice || 'neutral';
+        const jyutping = el.dataset.jyutping || '';
+        el.dataset.pitchState = 'loading';
+
+        let finalUrl = src;
+        if (Number.isFinite(start) && Number.isFinite(end)) {
+            try {
+                finalUrl = await getSlicedAudioBlobUrl(src, start, end);
+            } catch (error) {
+                console.error('Slicing failed:', error);
+            }
+        }
+
+        el.innerHTML = '';
+        const { canvas, chart } = createPitchCanvas(el);
+
+        try {
+            const pitches = await computePitchCurve(finalUrl);
+            const rect = chart.getBoundingClientRect();
+            canvas.width = Math.max(1, Math.round(rect.width));
+            canvas.height = Math.max(1, Math.round(rect.height));
+            drawPitchCurve(canvas, pitches, getTrackDuration(pitches), voice, {
+                maxPoints: getDisplayPointBudget(jyutping)
+            });
+            el.dataset.pitchState = 'ready';
+        } catch (error) {
+            console.error('Error drawing pitch curve:', error);
+            chart.textContent = '音高圖未能載入';
+            chart.classList.add('pitch-chart-error');
+            el.dataset.pitchState = 'error';
+        }
+    }
+
+    // Native Audio keeps playback independent from pitch-panel visibility.
     async playAudio(audioId, src, startTime, endTime) {
-        // Stop currently playing
-        Object.values(this.wavesurfers).forEach(ws => {
-            if (ws && ws !== 'loading' && typeof ws.isPlaying === 'function' && ws.isPlaying()) ws.pause();
-        });
-        Object.values(this.recordWavesurfers).forEach(ws => {
-            if (ws && ws !== 'loading' && typeof ws.isPlaying === 'function' && ws.isPlaying()) ws.pause();
-        });
         Object.values(this.simpleAudios).forEach(audio => {
             if (audio && typeof audio.pause === 'function') audio.pause();
         });
-        
-        // If it's a quiz option or similar without a wavesurfer container
-        if (!this.wavesurfers[audioId] && src) {
-            let finalUrl = src;
-            if (startTime !== undefined && endTime !== undefined && startTime !== null && endTime !== null) {
-                finalUrl = await getSlicedAudioBlobUrl(src, startTime, endTime);
-            }
-            if (!this.simpleAudios[audioId]) {
-                this.simpleAudios[audioId] = new Audio(finalUrl);
-            }
-            this.simpleAudios[audioId].currentTime = 0;
-            this.simpleAudios[audioId].play().catch(e => {
-                alert('播放失敗，請檢查錄音檔案：' + src);
-            });
-            return;
+
+        if (!src) return;
+        let finalUrl = src;
+        if (Number.isFinite(startTime) && Number.isFinite(endTime)) {
+            finalUrl = await getSlicedAudioBlobUrl(src, startTime, endTime);
         }
 
-        const ws = this.wavesurfers[audioId];
-        if (ws && ws !== 'loading' && typeof ws.playPause === 'function') {
-            ws.playPause();
-        }
+        if (!this.simpleAudios[audioId]) this.simpleAudios[audioId] = new Audio(finalUrl);
+        this.simpleAudios[audioId].currentTime = 0;
+        this.simpleAudios[audioId].play().catch(() => {
+            alert('播放失敗，請檢查錄音檔案：' + src);
+        });
     }
     
     // Start/Stop recording audio
@@ -237,13 +214,14 @@ export class AudioPlayer {
         
         this.mediaRecorder.start();
         
-        this.showStatus(audioId, '🎤 錄音中... (再次點擊以停止)', 'recording');
+        this.showStatus(audioId, '錄音中，再按一次停止', 'recording');
         this.updateRecordButton(audioId, true);
     }
     
     stopRecording() {
         if (!this.isRecording || !this.mediaRecorder) return;
         this.isRecording = false;
+        this.setRecordButtonAvailability(this.currentRecordingId, false);
         this.mediaRecorder.stop();
     }
     
@@ -257,12 +235,8 @@ export class AudioPlayer {
         const audioUrl = URL.createObjectURL(audioBlob);
         
         this.updateRecordButton(audioId, false);
-        this.showStatus(
-            audioId,
-            this.visualizationEnabled ? '✓ 錄音完成！點擊播放對比波形' : '✓ 錄音完成！點擊播放錄音',
-            'success'
-        );
-        
+        this.hideStatus(audioId);
+        this.setRecordButtonAvailability(audioId, false);
         this.renderRecordedAudio(audioId, audioUrl);
     }
 
@@ -272,91 +246,54 @@ export class AudioPlayer {
             return;
         }
 
-        const container = document.getElementById(`spectrogram-container-${audioId}`);
-        const specDiv = document.getElementById(`spectrogram-${audioId}`);
+        const container = document.getElementById(`recording-attempts-${audioId}`);
+        const item = container ? container.closest('.audio-practice-item') : null;
         
-        if (container && specDiv) {
+        if (container && item) {
             container.classList.remove('hidden');
-            specDiv.innerHTML = ''; // clear previous
-            
-            specDiv.style.position = 'relative';
-            specDiv.style.display = 'flex';
-            
-            specDiv.appendChild(createPitchAxis());
-            
-            const wavesurferContainer = document.createElement('div');
-            wavesurferContainer.style.flex = '1';
-            wavesurferContainer.style.position = 'relative';
-            wavesurferContainer.style.overflow = 'hidden';
-            specDiv.appendChild(wavesurferContainer);
-            
-            const canvas = document.createElement('canvas');
-            canvas.style.position = 'absolute';
-            canvas.style.top = '0';
-            canvas.style.left = '0';
-            canvas.style.width = '100%';
-            canvas.style.height = '100%';
-            canvas.style.pointerEvents = 'none';
-            canvas.style.zIndex = '10'; // Ensure it overlaps graph
-            wavesurferContainer.appendChild(canvas);
+            container.innerHTML = '';
+            const attempt = document.createElement('div');
+            attempt.className = 'recording-result recording-attempt';
+            attempt.innerHTML = `
+                <hr class="recording-divider">
+                <div class="audio-panel-toolbar recorded-panel-toolbar">
+                    <button type="button" class="btn-icon audio-action-button audio-play-button" title="播放錄音" aria-label="播放錄音">&#9654;</button>
+                    <button type="button" class="btn-icon audio-action-button recording-delete-button" title="刪除錄音" aria-label="刪除錄音">&#128465;</button>
+                </div>
+                <div class="spectrogram"></div>
+            `;
+            container.appendChild(attempt);
+            this.expandRecordingItem(item, container.children.length);
+            const specDiv = attempt.querySelector('.spectrogram');
+            const playButton = attempt.querySelector('.audio-play-button');
+            const deleteButton = attempt.querySelector('.recording-delete-button');
+            const { canvas, chart } = createPitchCanvas(specDiv);
+            const samplePanel = document.getElementById(`waveform-${audioId}`);
+            const pointBudget = getDisplayPointBudget(samplePanel ? samplePanel.dataset.jyutping : '');
+            const recordingKey = `recording-${audioId}`;
+            this.simpleAudios[recordingKey] = new Audio(audioUrl);
+            const playRecording = () => {
+                Object.values(this.simpleAudios).forEach(audio => {
+                    if (audio && typeof audio.pause === 'function') audio.pause();
+                });
+                this.simpleAudios[recordingKey].currentTime = 0;
+                this.simpleAudios[recordingKey].play().catch(() => alert('播放錄音失敗'));
+            };
+            playButton.onclick = playRecording;
+            deleteButton.onclick = () => this.deleteRecording(audioId, audioUrl, recordingKey, container, item);
 
-            let WaveSurfer;
             try {
-                WaveSurfer = await loadWaveSurfer();
+                const pitches = await computePitchCurve(audioUrl);
+                const rect = chart.getBoundingClientRect();
+                canvas.width = Math.max(1, Math.round(rect.width));
+                canvas.height = Math.max(1, Math.round(rect.height));
+                drawPitchCurve(canvas, pitches, getTrackDuration(pitches), 'neutral', {
+                    maxPoints: pointBudget
+                });
             } catch (error) {
-                console.error('Could not load visualization library:', error);
-                wavesurferContainer.innerHTML = `<div style="text-align:center; padding-top:15px; color:var(--text-secondary);">圖像載入失敗</div>`;
-                return;
-            }
-            
-            const ws = WaveSurfer.create({
-                container: wavesurferContainer,
-                waveColor: 'transparent',
-                progressColor: 'rgba(0, 0, 0, 0.1)',
-                cursorColor: '#333',
-            });
-            ws.load(audioUrl);
-            this.recordWavesurfers[audioId] = ws;
-            
-            ws.on('ready', async () => {
-                const duration = ws.getDuration();
-                const rect = wavesurferContainer.getBoundingClientRect();
-                canvas.width = rect.width;
-                canvas.height = rect.height;
-                
-                try {
-                    const pitches = await computePitchCurve(audioUrl);
-                    canvas.style.pointerEvents = 'auto'; // allow hover
-                    drawPitchCurve(canvas, pitches, duration);
-                } catch(e) {
-                    console.error(e);
-                }
-            });
-            
-            let playbackDiv = document.getElementById(`playback-${audioId}`);
-            if (!playbackDiv) {
-                playbackDiv = document.createElement('div');
-                playbackDiv.id = `playback-${audioId}`;
-                playbackDiv.style.marginTop = 'var(--spacing-sm)';
-                playbackDiv.style.display = 'block'; // Make sure there is clear layout flow
-                playbackDiv.style.clear = 'both';
-                
-                // Moved playback button outside spectrogram so it doesn't block
-                const playBtn = document.createElement('button');
-                playBtn.className = 'btn-icon';
-                playBtn.style.backgroundColor = '#F3AB63';
-                playBtn.style.color = 'white';
-                playBtn.style.width = '100%'; // Spans correctly under
-                playBtn.style.justifyContent = 'center';
-                playBtn.innerHTML = '🎧';
-                playBtn.onclick = () => {
-                    if (this.recordWavesurfers[audioId]) {
-                        this.recordWavesurfers[audioId].playPause();
-                    }
-                };
-                
-                playbackDiv.appendChild(playBtn);
-                container.appendChild(playbackDiv);
+                console.error('Error drawing recorded pitch curve:', error);
+                chart.textContent = '音高圖未能載入';
+                chart.classList.add('pitch-chart-error');
             }
         }
     }
@@ -365,15 +302,16 @@ export class AudioPlayer {
         const container = document.getElementById(`recording-playback-container-${audioId}`);
         if (!container) return;
 
+        container.classList.remove('hidden');
+        container.innerHTML = '';
         const recordingKey = `recording-${audioId}`;
         this.simpleAudios[recordingKey] = new Audio(audioUrl);
 
-        container.classList.remove('hidden');
-        container.innerHTML = '';
-
         const playBtn = document.createElement('button');
-        playBtn.className = 'btn-icon audio-only-playback-btn';
-        playBtn.innerHTML = '🎧';
+        playBtn.className = 'btn-icon audio-action-button audio-only-playback-btn';
+        playBtn.title = '播放錄音';
+        playBtn.setAttribute('aria-label', '播放錄音');
+        playBtn.innerHTML = '&#9654;';
         playBtn.onclick = () => {
             Object.values(this.simpleAudios).forEach(audio => {
                 if (audio && typeof audio.pause === 'function') audio.pause();
@@ -384,7 +322,56 @@ export class AudioPlayer {
             });
         };
 
-        container.appendChild(playBtn);
+        const deleteBtn = document.createElement('button');
+        deleteBtn.className = 'btn-icon audio-action-button recording-delete-button';
+        deleteBtn.title = '刪除錄音';
+        deleteBtn.setAttribute('aria-label', '刪除錄音');
+        deleteBtn.innerHTML = '&#128465;';
+
+        const attempt = document.createElement('div');
+        attempt.className = 'recording-attempt audio-only-attempt';
+        const toolbar = document.createElement('div');
+        toolbar.className = 'audio-panel-toolbar recorded-panel-toolbar';
+        toolbar.appendChild(playBtn);
+        toolbar.appendChild(deleteBtn);
+        attempt.appendChild(toolbar);
+        container.appendChild(attempt);
+        const item = container.closest('.audio-practice-item');
+        if (item) this.expandRecordingItem(item, container.children.length);
+        deleteBtn.onclick = () => this.deleteRecording(audioId, audioUrl, recordingKey, container, item);
+    }
+
+    expandRecordingItem(item) {
+        item.classList.add('has-recording');
+        item.classList.add('attempt-span-2');
+        item.style.setProperty('--panel-count', '2');
+    }
+
+    deleteRecording(audioId, audioUrl, recordingKey, container, item) {
+        const audio = this.simpleAudios[recordingKey];
+        if (audio) audio.pause();
+        delete this.simpleAudios[recordingKey];
+        URL.revokeObjectURL(audioUrl);
+        container.innerHTML = '';
+        container.classList.add('hidden');
+        if (item) {
+            item.classList.remove('has-recording', 'attempt-span-2');
+            item.style.removeProperty('--panel-count');
+        }
+        this.setRecordButtonAvailability(audioId, true);
+        this.hideStatus(audioId);
+    }
+
+    setRecordButtonAvailability(audioId, isAvailable) {
+        const button = document.querySelector(`button[data-record-button="${audioId}"]`);
+        if (button) button.disabled = !isAvailable;
+    }
+
+    hideStatus(audioId) {
+        const statusDiv = document.getElementById(`recording-status-${audioId}`);
+        if (!statusDiv) return;
+        statusDiv.classList.add('hidden');
+        statusDiv.textContent = '';
     }
     
     updateRecordButton(audioId, isRecording) {
@@ -397,10 +384,14 @@ export class AudioPlayer {
             if (btn.dataset.recordButton === audioId || btn.textContent.includes('錄音') || btn.textContent.includes('停止')) {
                 if (isRecording) {
                     btn.classList.add('recording');
-                    btn.innerHTML = '⏹️ 停止錄音';
+                    btn.innerHTML = '&#9632;';
+                    btn.title = '停止錄音';
+                    btn.setAttribute('aria-label', '停止錄音');
                 } else {
                     btn.classList.remove('recording');
-                    btn.innerHTML = btn.dataset.defaultLabel || '🎤 對比錄音';
+                    btn.innerHTML = btn.dataset.defaultLabel || '&#9679;';
+                    btn.title = '錄音';
+                    btn.setAttribute('aria-label', '錄音');
                 }
             }
         });

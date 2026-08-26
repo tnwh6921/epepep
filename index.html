@@ -4,46 +4,72 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>ToneDuck: 廣東話聲調練習平台</title>
-    <link rel="stylesheet" href="css/styles.css">
+    <link rel="stylesheet" href="css/styles.css?v=20260827f">
 </head>
-<body>
-    <header>
-        <div class="container" style="display: flex; justify-content: space-between; align-items: flex-start;">
-            <div>
-                <h1>🎓 ToneDuck: 廣東話聲調練習平台</h1>
-                <p class="subtitle">學習廣東話聲調的互動課程</p>
-            </div>
-            <div id="languageToggle" style="cursor: pointer; background: var(--primary-color); color: white; padding: 0.3rem 0.6rem; border-radius: var(--border-radius); font-weight: bold; font-family: sans-serif; margin-top: 1rem;">
-                <span id="langTrad" style="opacity: 1; margin-right: 0.2rem;">繁</span>
-                <span style="opacity: 0.5;">|</span>
-                <span id="langSimp" style="opacity: 0.5; margin-left: 0.2rem;">简</span>
+<body class="home-page">
+    <header class="site-header home-header">
+        <div class="container home-header-inner">
+            <a class="home-brand" href="index.html" aria-label="ToneDuck 首頁">
+                <strong>ToneDuck</strong>
+                <span>廣東話聲調練習</span>
+            </a>
+            <div class="home-header-tools">
+                <button id="loginButton" class="login-button" type="button">登入</button>
+                <div id="languageToggle" class="language-toggle" role="button" tabindex="0" aria-label="切換繁簡">
+                    <span id="langTrad">繁</span>
+                    <span class="language-divider">|</span>
+                    <span id="langSimp">简</span>
+                </div>
             </div>
         </div>
     </header>
 
-    <main class="container">
-        <section class="intro">
-            <h2>歡迎！</h2>
-            <p>透過以下單元學習廣東話聲調，課程包含：</p>
-            <ul>
-                <li>介紹聲調特點</li>
-                <li>聲調單字及雙音節練習</li>
-                <li>互動選擇題</li>
-                <li>聲音錄製及音高曲線對比</li>
-            </ul>
+    <main class="container home-main">
+        <section class="home-cover" aria-labelledby="homeTitle">
+            <img class="home-cover-image" src="asset/images/tone.jpeg" alt="六個廣東話聲調的音高走勢圖">
+            <div class="home-cover-caption">
+                <span class="home-kicker">粵語聲調課程</span>
+                <div class="home-cover-title">
+                    <h1 id="homeTitle">ToneDuck</h1>
+                    <p class="home-local-title">廣東話聲調練習平台</p>
+                </div>
+                <p class="home-summary">五個單元，由辨認聲調開始，逐步練習聆聽、發音與聲調控制。</p>
+            </div>
         </section>
 
-        <section class="lessons-grid" id="lessonsContainer">
-            <!-- Lessons will be dynamically loaded here -->
+        <section class="course-path" aria-labelledby="coursePathTitle">
+            <div class="course-path-heading">
+                <div>
+                    <span class="section-eyebrow">課程目錄</span>
+                    <h2 id="coursePathTitle">五個練習單元</h2>
+                    <p>循序認識廣東話六個聲調，完成每課的示例、練習與遊戲。</p>
+                </div>
+                <span class="course-count">01–05</span>
+            </div>
+            <div class="course-preferences" aria-label="課程顯示選項">
+                <label class="preference-control" for="visualizationToggle">
+                    <span>音高圖</span>
+                    <input id="visualizationToggle" type="checkbox" role="switch" checked>
+                    <span class="toggle-track" aria-hidden="true"><span></span></span>
+                </label>
+                <label class="preference-control" for="exercisesToggle">
+                    <span>測驗與遊戲</span>
+                    <input id="exercisesToggle" type="checkbox" role="switch" checked>
+                    <span class="toggle-track" aria-hidden="true"><span></span></span>
+                </label>
+            </div>
+            <div class="lessons-grid" id="lessonsContainer">
+                <!-- Lessons will be dynamically loaded here -->
+            </div>
         </section>
     </main>
 
     <footer>
         <div class="container">
-            <p>© 2026 Cantonese Jyutping Tutorial</p>
+            <p>License: The Education University of Hong Kong.</p>
         </div>
     </footer>
 
-    <script type="module" src="js/app.js"></script>
+    <script type="module" src="js/app.js?v=20260827g"></script>
 </body>
 </html>

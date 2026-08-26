@@ -6,7 +6,7 @@ const LOCAL_DATA_PATH = './data/lessons.json';
 
 export async function loadLessonsData() {
     try {
-        const response = await fetch(LOCAL_DATA_PATH);
+        const response = await fetch(`${LOCAL_DATA_PATH}?t=${Date.now()}`, { cache: 'no-store' });
         
         if (!response.ok) {
             throw new Error(`HTTP error! status: ${response.status}`);

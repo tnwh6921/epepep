@@ -1,13 +1,14 @@
 // Pitch Detection Module
-// Calculates and cleans pitch points every 5ms.
+// Calculates pitch candidates every 10 ms, then cleans and downsamples them.
 
 const PITCH_CONFIG = {
     minPitch: 40,
     maxPitch: 360,
     maxCandidatePitch: 420,
     displayMaxPitch: 400,
-    frameStepSeconds: 0.005,
+    frameStepSeconds: 0.01,
     windowSeconds: 0.06,
+    targetAnalysisSampleRate: 16000,
     minRms: 0.0045,
     yinThreshold: 0.14,
     minConfidence: 0.78,
@@ -16,7 +17,7 @@ const PITCH_CONFIG = {
     octaveSuspectPitch: 275,
     octaveCorrectionMarginSemitones: 4,
     maxHighFragmentSeconds: 0.12,
-    medianWindowPoints: 7,
+    medianWindowPoints: 5,
     maxMedianDeviationSemitones: 3.5,
     maxLowMedianDeviationSemitones: 7,
     maxFrameJumpSemitones: 1.8,
@@ -37,9 +38,23 @@ const PITCH_CONFIG = {
     creakyMinAperiodicity: 0.08,
     creakyMinScore: 4,
     creakyMinConfidence: 0.48,
+    coherentRunMinPitch: 75,
+    coherentRunMaxPitch: 280,
+    coherentRunMinConfidence: 0.5,
+    coherentRunMinRmsRatio: 2,
+    coherentRunMinPoints: 4,
+    coherentRunMaxStepSemitones: 1.8,
+    irregularPulseMinPitch: 70,
+    irregularPulseMaxPitch: 130,
+    irregularPulseMinConfidence: 0.32,
+    irregularPulseMinRmsRatio: 2,
+    irregularPulseMinRunPoints: 3,
+    irregularPulseMinAnchoredRunPoints: 2,
+    irregularPulseAnchorMaxSemitones: 4.5,
+    irregularPulseMaxStepSemitones: 2.5,
     lowRegisterOctavePitch: 150,
     lowRegisterOctaveMaxPitch: 170,
-    continuityLookaroundPoints: 5,
+    continuityLookaroundPoints: 3,
     minContinuityRmsRatio: 0.5,
     minContinuityTrendSemitones: 0.45,
     minGapRmsRatio: 0.35,
@@ -55,47 +70,72 @@ const PITCH_CONFIG = {
     minDetachedPostRiseDropSemitones: 3,
     minHardDetachedPostRiseDropSemitones: 4.5,
     minDrawableSegmentPoints: 3,
-    smoothingWindowPoints: 11
+    maxWeakDetachedSegmentSeconds: 0.13,
+    weakDetachedRmsRatio: 0.48,
+    smoothingWindowPoints: 5
 };
+
+const pitchCurveCache = new Map();
 
 const PITCH_COLORS = {
     male: '#2563EB',
     female: '#D9466E',
-    neutral: '#4F46E5'
-};
-
-const VOICE_LABELS = {
-    male: '男聲',
-    female: '女聲'
+    neutral: '#52525B'
 };
 
 /*
 Pitch-detection pipeline, kept here for future tuning:
-1. Decode audio and analyze overlapping 60 ms frames every 5 ms.
+1. Decode audio, reduce it to about 16 kHz, and analyze overlapping 60 ms
+   frames every 10 ms. Speech F0 is preserved while YIN does substantially less
+   work than it would on the original 44.1/48 kHz recording.
 2. Estimate F0 with a YIN-style cumulative difference function. This is more
    stable than raw autocorrelation for short Cantonese syllables.
 3. Keep a broad candidate range (40-420 Hz), with a lower confidence threshold
    below 100 Hz so low dips/falls are not silently dropped.
-4. Normalize common octave-doubling errors, especially short high fragments.
-5. Correct lower-register octave doubling when the wav frame has creaky-voice
+4. Recover moderately confident candidates only when at least four energetic
+   frames make a coherent 75-280 Hz contour. This retains steady Tone 4 falls
+   that narrowly miss the normal per-frame confidence gate, without admitting
+   short high-frequency fragments. Recover irregular low-register pulse trains
+   separately when at least three candidates form a coherent 70-130 Hz run. A
+   two-frame run is kept only when it is pitch-compatible with a nearby accepted
+   contour. Individual guesses and 40 Hz boundary candidates stay rejected.
+5. Normalize common octave-doubling errors, especially short high fragments.
+6. Correct lower-register octave doubling when the wav frame has creaky-voice
    cues: low halved F0, subharmonic energy, low H1-H2-style balance, jitter, and
    low-periodicity/noisy YIN evidence. The same correction can also be supported
    by the surrounding audio-derived contour.
-6. Use intensity as a secondary cue. If neighboring frames are still energetic
+7. Use intensity as a secondary cue. If neighboring frames are still energetic
    and the local slope keeps the same direction, large adjacent F0 steps are
    treated as continuous tonal movement rather than glitches.
-7. Reject local median outliers and implausible frame jumps in semitone space,
+8. Reject local median outliers and implausible frame jumps in semitone space,
    except for the energy-supported continuous rises/falls described above.
-8. Interpolate short gaps. If the gap stays energetic and has no clear RMS
+9. Interpolate short gaps. If the gap stays energetic and has no clear RMS
    valley or pitch reset, allow a slightly longer interpolation window so a
    steady tonal rise/fall is not split into pieces. Do not bridge syllable
    boundaries just because the surrounding frames are loud.
-9. Trim post-rise release artifacts when energy drops, or when the post-peak
+10. Trim post-rise release artifacts when energy drops, or when the post-peak
    tail resets downward and then stays level. This keeps real second syllables
    or strong falling/rising motion from being mistaken for tone-2 release tails.
+11. Remove only short detached fragments whose RMS is weak relative to the same
+    clip. Intensity is not a global gate: long low-volume syllables and low male
+    or creaky F0 remain eligible for display.
+12. Keep the cleaned analysis track, but draw only an evenly sampled budget of
+    20 points per Jyutping syllable. Endpoints and separate voiced segments are
+    retained, so the lighter display does not reconnect genuine pauses.
 */
 
 export async function computePitchCurve(audioUrl) {
+    if (pitchCurveCache.has(audioUrl)) return pitchCurveCache.get(audioUrl);
+
+    const pending = computePitchCurveUncached(audioUrl).catch((error) => {
+        pitchCurveCache.delete(audioUrl);
+        throw error;
+    });
+    pitchCurveCache.set(audioUrl, pending);
+    return pending;
+}
+
+async function computePitchCurveUncached(audioUrl) {
     const pitchContext = { ...PITCH_CONFIG };
     const audioContext = new (window.AudioContext || window.webkitAudioContext)();
     
@@ -104,27 +144,53 @@ export async function computePitchCurve(audioUrl) {
     const arrayBuffer = await response.arrayBuffer();
     const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
     
-    const float32Array = audioBuffer.getChannelData(0);
-    const sampleRate = audioBuffer.sampleRate;
-    pitchContext.durationSeconds = audioBuffer.duration || (float32Array.length / sampleRate);
+    const originalSamples = audioBuffer.getChannelData(0);
+    const analysis = downsampleForPitch(
+        originalSamples,
+        audioBuffer.sampleRate,
+        PITCH_CONFIG.targetAnalysisSampleRate
+    );
+    const float32Array = analysis.samples;
+    const sampleRate = analysis.sampleRate;
+    pitchContext.durationSeconds = audioBuffer.duration || (originalSamples.length / audioBuffer.sampleRate);
     
     const stepSize = Math.floor(sampleRate * PITCH_CONFIG.frameStepSeconds);
     const windowSize = Math.floor(sampleRate * PITCH_CONFIG.windowSeconds);
     
     const pitches = [];
     for (let i = 0; i < float32Array.length - windowSize; i += stepSize) {
-        const window = float32Array.slice(i, i + windowSize);
+        const window = float32Array.subarray(i, i + windowSize);
         const candidate = detectPitchCandidate(window, sampleRate, pitchContext);
         pitches.push({
             time: i / sampleRate,
             pitch: candidate && candidate.pitch ? candidate.pitch : null,
             confidence: candidate ? candidate.confidence : 0,
             rms: candidate ? candidate.rms : 0,
-            creakyOctave: candidate ? candidate.creakyOctave : null
+            creakyOctave: candidate ? candidate.creakyOctave : null,
+            candidatePitch: candidate ? candidate.candidatePitch : null
         });
     }
     
-    return cleanPitchTrack(pitches, pitchContext);
+    const cleanedTrack = cleanPitchTrack(pitches, pitchContext);
+    cleanedTrack.durationSeconds = pitchContext.durationSeconds;
+    audioContext.close().catch(() => {});
+    return cleanedTrack;
+}
+
+function downsampleForPitch(samples, sampleRate, targetSampleRate) {
+    const factor = Math.max(1, Math.round(sampleRate / targetSampleRate));
+    if (factor === 1) return { samples, sampleRate };
+
+    const output = new Float32Array(Math.ceil(samples.length / factor));
+    for (let outputIndex = 0; outputIndex < output.length; outputIndex++) {
+        const start = outputIndex * factor;
+        const end = Math.min(samples.length, start + factor);
+        let sum = 0;
+        for (let inputIndex = start; inputIndex < end; inputIndex++) sum += samples[inputIndex];
+        output[outputIndex] = sum / (end - start);
+    }
+
+    return { samples: output, sampleRate: sampleRate / factor };
 }
 
 function detectPitchCandidate(buf, sampleRate, pitchContext = PITCH_CONFIG) {
@@ -206,10 +272,10 @@ function detectPitchCandidate(buf, sampleRate, pitchContext = PITCH_CONFIG) {
         : getMinConfidenceForPitch(pitch, pitchContext);
 
     if (!isCandidatePitchInRange(pitch, pitchContext) || confidence < minConfidence) {
-        return { pitch: null, confidence, rms };
+        return { pitch: null, confidence, rms, candidatePitch: pitch };
     }
 
-    return { pitch, confidence, rms, creakyOctave };
+    return { pitch, confidence, rms, creakyOctave, candidatePitch: pitch };
 }
 
 function detectCreakyOctaveCandidate(samples, difference, bestLag, bestValue, sampleRate, pitchContext = PITCH_CONFIG) {
@@ -375,7 +441,9 @@ function parabolicMinimum(values, index) {
 }
 
 function cleanPitchTrack(points, pitchContext = PITCH_CONFIG) {
-    const octaveCorrected = correctOctaveErrors(points, pitchContext);
+    const coherentRunsRecovered = recoverCoherentCandidateRuns(points, pitchContext);
+    const irregularPulseRecovered = recoverIrregularPulseRuns(coherentRunsRecovered, pitchContext);
+    const octaveCorrected = correctOctaveErrors(irregularPulseRecovered, pitchContext);
     const lowRegisterCorrected = correctLowRegisterOctaveErrors(octaveCorrected, pitchContext);
     const rangeFiltered = lowRegisterCorrected.map(p => ({
         ...p,
@@ -388,7 +456,174 @@ function cleanPitchTrack(points, pitchContext = PITCH_CONFIG) {
     const jumpFiltered = rejectAbruptJumps(medianFiltered, pitchContext);
     const releaseTrimmed = trimPostRiseTails(jumpFiltered);
     const interpolated = interpolateShortGaps(releaseTrimmed, pitchContext);
-    return enforceSmoothJumps(smoothPitchTrack(interpolated, pitchContext), pitchContext);
+    const smoothed = enforceSmoothJumps(smoothPitchTrack(interpolated, pitchContext), pitchContext);
+    return rejectWeakDetachedSegments(smoothed);
+}
+
+// A stable run is stronger evidence than any one borderline YIN frame. This is
+// deliberately capped below the high-fragment range and still requires energy,
+// duration, and frame-to-frame continuity, so it does not act as a broad lower
+// confidence threshold for the entire recording.
+function recoverCoherentCandidateRuns(points, pitchContext = PITCH_CONFIG) {
+    const recovered = points.map(point => ({ ...point }));
+    let index = 0;
+
+    while (index < recovered.length) {
+        if (!isCoherentRunCandidate(recovered[index], pitchContext)) {
+            index++;
+            continue;
+        }
+
+        const runStart = index;
+        let previousPitch = recovered[index].candidatePitch;
+        index++;
+        while (index < recovered.length && isCoherentRunCandidate(recovered[index], pitchContext)) {
+            const step = Math.abs(semitoneDistance(recovered[index].candidatePitch, previousPitch));
+            if (step > PITCH_CONFIG.coherentRunMaxStepSemitones) break;
+            previousPitch = recovered[index].candidatePitch;
+            index++;
+        }
+
+        if (index - runStart < PITCH_CONFIG.coherentRunMinPoints) continue;
+        for (let pointIndex = runStart; pointIndex < index; pointIndex++) {
+            recovered[pointIndex] = {
+                ...recovered[pointIndex],
+                pitch: recovered[pointIndex].candidatePitch,
+                coherentRunRecovered: true
+            };
+        }
+    }
+
+    return recovered;
+}
+
+function isCoherentRunCandidate(point, pitchContext = PITCH_CONFIG) {
+    return point &&
+        point.pitch === null &&
+        Number.isFinite(point.candidatePitch) &&
+        point.candidatePitch >= PITCH_CONFIG.coherentRunMinPitch &&
+        point.candidatePitch <= PITCH_CONFIG.coherentRunMaxPitch &&
+        point.confidence >= PITCH_CONFIG.coherentRunMinConfidence &&
+        point.rms >= pitchContext.minRms * PITCH_CONFIG.coherentRunMinRmsRatio;
+}
+
+// Creaky voice can have real glottal periods whose spacing is irregular enough
+// that no individual YIN frame reaches the normal confidence threshold. Recover
+// only sustained, energetic low-register runs with a coherent candidate contour;
+// isolated low guesses and 40 Hz boundary failures are left as gaps.
+function recoverIrregularPulseRuns(points, pitchContext = PITCH_CONFIG) {
+    const recovered = points.map(point => ({ ...point }));
+    let index = 0;
+
+    while (index < recovered.length) {
+        if (!isIrregularPulseCandidate(recovered[index], pitchContext)) {
+            index++;
+            continue;
+        }
+
+        const runStart = index;
+        let previousPitch = recovered[index].candidatePitch;
+        index++;
+        while (index < recovered.length && isIrregularPulseCandidate(recovered[index], pitchContext)) {
+            const step = Math.abs(semitoneDistance(recovered[index].candidatePitch, previousPitch));
+            if (step > PITCH_CONFIG.irregularPulseMaxStepSemitones) break;
+            previousPitch = recovered[index].candidatePitch;
+            index++;
+        }
+
+        const runEnd = index - 1;
+        const runLength = index - runStart;
+        const isLongEnough = runLength >= PITCH_CONFIG.irregularPulseMinRunPoints;
+        const isAnchoredPair = runLength >= PITCH_CONFIG.irregularPulseMinAnchoredRunPoints &&
+            hasNearbyIrregularPulseAnchor(recovered, runStart, runEnd);
+        if (!isLongEnough && !isAnchoredPair) continue;
+        for (let pointIndex = runStart; pointIndex < index; pointIndex++) {
+            recovered[pointIndex] = {
+                ...recovered[pointIndex],
+                pitch: recovered[pointIndex].candidatePitch,
+                irregularPulseRecovered: true
+            };
+        }
+    }
+
+    return recovered;
+}
+
+function hasNearbyIrregularPulseAnchor(points, runStart, runEnd) {
+    const maxLookaround = Math.ceil(
+        PITCH_CONFIG.maxInterpolatedGapSeconds / PITCH_CONFIG.frameStepSeconds
+    );
+    const anchors = [
+        findNearestPitchIndex(points, runStart, -1, maxLookaround),
+        findNearestPitchIndex(points, runEnd, 1, maxLookaround)
+    ];
+
+    return anchors.some(anchorIndex => {
+        if (anchorIndex < 0) return false;
+        const runEdgePitch = anchorIndex < runStart
+            ? points[runStart].candidatePitch
+            : points[runEnd].candidatePitch;
+        return Math.abs(semitoneDistance(runEdgePitch, points[anchorIndex].pitch)) <=
+            PITCH_CONFIG.irregularPulseAnchorMaxSemitones;
+    });
+}
+
+function isIrregularPulseCandidate(point, pitchContext = PITCH_CONFIG) {
+    return point &&
+        point.pitch === null &&
+        Number.isFinite(point.candidatePitch) &&
+        point.candidatePitch >= PITCH_CONFIG.irregularPulseMinPitch &&
+        point.candidatePitch <= PITCH_CONFIG.irregularPulseMaxPitch &&
+        point.confidence >= PITCH_CONFIG.irregularPulseMinConfidence &&
+        point.rms >= pitchContext.minRms * PITCH_CONFIG.irregularPulseMinRmsRatio;
+}
+
+// A detached fragment is suspicious only when it is both very short and quiet
+// relative to voiced material in this recording. This avoids a fixed intensity
+// threshold that would erase valid low-register or softly spoken syllables.
+function rejectWeakDetachedSegments(points) {
+    const voicedRms = points
+        .filter(point => point.pitch !== null && Number.isFinite(point.rms) && point.rms > 0)
+        .map(point => point.rms);
+    if (voicedRms.length < 6) return points;
+
+    const referenceRms = getMedian(voicedRms);
+    const cleaned = points.map(point => ({ ...point }));
+    let index = 0;
+
+    while (index < cleaned.length) {
+        if (cleaned[index].pitch === null) {
+            index++;
+            continue;
+        }
+
+        const start = index;
+        while (index + 1 < cleaned.length &&
+            cleaned[index + 1].pitch !== null &&
+            cleaned[index + 1].time - cleaned[index].time <= PITCH_CONFIG.maxInterpolatedGapSeconds) {
+            index++;
+        }
+        const end = index;
+        const duration = cleaned[end].time - cleaned[start].time + PITCH_CONFIG.frameStepSeconds;
+        const detachedBefore = start > 0 && cleaned[start - 1].pitch === null;
+        const detachedAfter = end < cleaned.length - 1 && cleaned[end + 1].pitch === null;
+        const segmentRms = getMeanRms(cleaned, start, end);
+
+        if ((detachedBefore || detachedAfter) &&
+            duration <= PITCH_CONFIG.maxWeakDetachedSegmentSeconds &&
+            segmentRms < referenceRms * PITCH_CONFIG.weakDetachedRmsRatio) {
+            for (let pointIndex = start; pointIndex <= end; pointIndex++) {
+                cleaned[pointIndex] = {
+                    ...cleaned[pointIndex],
+                    pitch: null,
+                    rejected: 'weak-detached-fragment'
+                };
+            }
+        }
+        index++;
+    }
+
+    return cleaned;
 }
 
 function correctOctaveErrors(points, pitchContext = PITCH_CONFIG) {
@@ -966,6 +1201,12 @@ function getMinConfidenceForPitch(pitch, pitchContext = PITCH_CONFIG) {
 
 function hasEnoughPitchConfidence(point, pitchContext = PITCH_CONFIG) {
     if (!point || point.pitch === null) return false;
+    if (point.coherentRunRecovered) {
+        return point.confidence >= PITCH_CONFIG.coherentRunMinConfidence;
+    }
+    if (point.irregularPulseRecovered) {
+        return point.confidence >= PITCH_CONFIG.irregularPulseMinConfidence;
+    }
     const minConfidence = point.creakyOctave
         ? Math.min(getMinConfidenceForPitch(point.pitch, pitchContext), PITCH_CONFIG.creakyMinConfidence)
         : getMinConfidenceForPitch(point.pitch, pitchContext);
@@ -1000,7 +1241,7 @@ function getMedian(values) {
         : sorted[middle];
 }
 
-export function drawPitchCurve(canvas, pitches, duration, voice = 'neutral') {
+export function drawPitchCurve(canvas, pitches, duration, voice = 'neutral', options = {}) {
     if (!canvas) return;
     
     const ctx = canvas.getContext('2d');
@@ -1011,10 +1252,15 @@ export function drawPitchCurve(canvas, pitches, duration, voice = 'neutral') {
 
     if (!pitches || pitches.length === 0) return;
 
-    const drawableSegments = buildDrawableSegments(pitches, width, height, duration);
+    const rawSegments = buildDrawableSegments(pitches, width, height, duration);
+    const drawableSegments = downsampleDrawableSegments(rawSegments, options.maxPoints);
     const drawablePoints = drawableSegments.flat();
 
     if (drawablePoints.length === 0) return;
+    canvas.dataset.renderedPointCount = String(drawablePoints.length);
+    if (Number.isFinite(options.maxPoints)) {
+        canvas.dataset.pointBudget = String(options.maxPoints);
+    }
 
     const pitchColor = getPitchColor(voice);
 
@@ -1027,63 +1273,6 @@ export function drawPitchCurve(canvas, pitches, duration, voice = 'neutral') {
 
     drawableSegments.forEach(segment => drawSmoothSegment(ctx, segment));
     ctx.stroke();
-
-    // Hover effect for exact values
-    const hoverDiv = document.createElement('div');
-    hoverDiv.style.position = 'absolute';
-    hoverDiv.style.color = pitchColor;
-    hoverDiv.style.fontWeight = 'bold';
-    hoverDiv.style.pointerEvents = 'none';
-    hoverDiv.style.display = 'none';
-    hoverDiv.style.backgroundColor = 'rgba(255, 255, 255, 0.8)';
-    hoverDiv.style.padding = '2px 4px';
-    hoverDiv.style.borderRadius = '4px';
-    hoverDiv.style.fontSize = '12px';
-    
-    // Make sure container is relative and add hover div
-    const container = canvas.parentElement;
-    if (!container.querySelector('.pitch-hover')) {
-        hoverDiv.className = 'pitch-hover';
-        container.appendChild(hoverDiv);
-        
-        container.addEventListener('mousemove', (e) => {
-            const rect = canvas.getBoundingClientRect();
-            const mouseX = e.clientX - rect.left;
-            
-            // Find closest time point
-            const timeAtMouse = (mouseX / width) * duration;
-            let closest = null;
-            let minDiff = Infinity;
-            
-            drawablePoints.forEach(point => {
-                const p = point.source;
-                if (p.pitch !== null) {
-                    const diff = Math.abs(p.time - timeAtMouse);
-                    if (diff < minDiff) {
-                        minDiff = diff;
-                        closest = p;
-                    }
-                }
-            });
-            
-            if (closest && minDiff < 0.1) { // within 100ms
-                const px = (closest.time / duration) * width;
-                const py = height - ((closest.pitch / PITCH_CONFIG.displayMaxPitch) * height);
-                
-                const voiceLabel = VOICE_LABELS[normalizeVoice(voice)];
-                hoverDiv.textContent = `${voiceLabel ? voiceLabel + ' · ' : ''}${Math.round(closest.pitch)} Hz`;
-                hoverDiv.style.left = (px) + 'px';
-                hoverDiv.style.top = (py - 20) + 'px';
-                hoverDiv.style.display = 'block';
-            } else {
-                hoverDiv.style.display = 'none';
-            }
-        });
-        
-        container.addEventListener('mouseleave', () => {
-            hoverDiv.style.display = 'none';
-        });
-    }
 }
 
 function normalizeVoice(voice) {
@@ -1095,6 +1284,23 @@ function normalizeVoice(voice) {
 
 function getPitchColor(voice) {
     return PITCH_COLORS[normalizeVoice(voice)] || PITCH_COLORS.neutral;
+}
+
+function downsampleDrawableSegments(segments, maxPoints) {
+    if (!Number.isFinite(maxPoints) || maxPoints < 2) return segments;
+
+    const totalPoints = segments.reduce((sum, segment) => sum + segment.length, 0);
+    if (totalPoints <= maxPoints) return segments;
+
+    return segments.map((segment) => {
+        const target = Math.max(2, Math.round(maxPoints * (segment.length / totalPoints)));
+        if (segment.length <= target) return segment;
+
+        return Array.from({ length: target }, (_, index) => {
+            const sourceIndex = Math.round(index * (segment.length - 1) / (target - 1));
+            return segment[sourceIndex];
+        });
+    });
 }
 
 function buildDrawableSegments(pitches, width, height, duration) {
